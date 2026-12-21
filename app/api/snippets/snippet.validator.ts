@@ -153,6 +153,111 @@ export const forkDuplicateSchema = z.object({
   code: z.string().min(1).optional(),
 });
 
+// ---------------------------------------------------------------------------
+// Bulk operation schemas
+// ---------------------------------------------------------------------------
+
+/** Upper bound on how many snippets a single bulk request may target. */
+export const MAX_BULK_SNIPPETS = 100;
+
+/** Identifier of a single snippet within a bulk request. */
+export const snippetIdSchema = z
+  .string({ required_error: "Snippet ID is required" })
+  .trim()
+  .min(1, "Snippet ID must not be empty")
+  .max(128, "Snippet ID must be under 128 characters");
+
+const bulkSnippetIdsSchema = z
+  .array(snippetIdSchema, { required_error: "snippetIds is required" })
+  .min(1, "At least one snippet ID is required")
+  .max(MAX_BULK_SNIPPETS, `A bulk request can target at most ${MAX_BULK_SNIPPETS} snippets`);
+
+export const bulkExportSchema = z.object({
+  snippetIds: bulkSnippetIdsSchema,
+}).strict();
+
+export const bulkMoveSchema = z.object({
+  snippetIds: bulkSnippetIdsSchema,
+  // null means "unfile" (remove from any folder)
+  folderId: z
+    .string()
+    .trim()
+    .min(1, "Folder ID must not be empty")
+    .max(128, "Folder ID must be under 128 characters")
+    .nullable(),
+}).strict();
+
+export const bulkDeleteSchema = z.object({
+  snippetIds: bulkSnippetIdsSchema,
+}).strict();
+
+export type BulkExportDTO = z.infer<typeof bulkExportSchema>;
+export type BulkMoveDTO = z.infer<typeof bulkMoveSchema>;
+export type BulkDeleteDTO = z.infer<typeof bulkDeleteSchema>;
+
+export type BulkResultStatus = "success" | "error";
+
+export type BulkResultCode =
+  | "VALIDATION_ERROR"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "PROCESSING_FAILURE";
+
+export interface BulkItemResult {
+  snippetId: string;
+  status: BulkResultStatus;
+  code?: BulkResultCode;
+  message?: string;
+}
+
+export interface BulkResponseBody {
+  results: BulkItemResult[];
+}
+
+/**
+ * Remove duplicate snippet identifiers while preserving first-seen order.
+ * Duplicates are reported separately so callers can surface them without
+ * processing the same snippet twice.
+ */
+export function deduplicateSnippetIds(snippetIds: string[]): {
+  uniqueIds: string[];
+  duplicates: string[];
+} {
+  const seen = new Set<string>();
+  const uniqueIds: string[] = [];
+  const duplicates: string[] = [];
+
+  for (const id of snippetIds) {
+    if (seen.has(id)) {
+      duplicates.push(id);
+    } else {
+      seen.add(id);
+      uniqueIds.push(id);
+    }
+  }
+
+  return { uniqueIds, duplicates };
+}
+
+/** Build the consistent `{ results: [...] }` body for bulk endpoints. */
+export function bulkResponseBody(results: BulkItemResult[]): BulkResponseBody {
+  return { results };
+}
+
+export function bulkSuccessResult(snippetId: string): BulkItemResult {
+  return { snippetId, status: "success" };
+}
+
+export function bulkErrorResult(
+  snippetId: string,
+  code: BulkResultCode,
+  message: string,
+): BulkItemResult {
+  return { snippetId, status: "error", code, message };
+}
+
 export type CreateSnippetDTO = z.infer<typeof createSnippetSchema>;
 export type UpdateSnippetDTO = z.infer<typeof updateSnippetSchema>;
 export type ImportSnippetDTO = z.infer<typeof importSnippetSchema>;

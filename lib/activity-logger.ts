@@ -46,7 +46,11 @@ export type ActivityAction =
   | "stellar.memo.attached"
   | "snippet.transaction.linked"
   | "snippet.transaction.confirmed"
-  | "snippet.transaction.failed";
+  | "snippet.transaction.failed"
+  | "snippet.bulk_exported"
+  | "snippet.bulk_moved"
+  | "snippet.bulk_deleted"
+  | "snippet.bulk_operation_failed";
 
 export interface ActivityLogEntry {
   id: string;
