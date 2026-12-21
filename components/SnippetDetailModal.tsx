@@ -22,12 +22,13 @@ import {
 } from "lucide-react";
 import { DerivationBadge } from "./DerivationBadge";
 import { SnippetShareModal } from "./SnippetShareModal";
+import {
   Code2,
   Eye,
   EyeOff,
 } from "lucide-react";
-import { DerivationBadge } from "./DerivationBadge";
 import { UsageInstructionsPanel } from "./UsageInstructionsPanel";
+import { ReadOnlySnippetPreview } from "./ReadOnlySnippetPreview";
 import { useWallet } from "./WalletConnect";
 import { toast } from "sonner";
 import { SnippetSummary } from "@/types/type";
@@ -403,32 +404,12 @@ export function SnippetDetailModal({
               onChange={(usage_instructions) => setSnippet({ ...snippet, usage_instructions })}
             />
 
-            {/* Code Block with Header Actions */}
-            <h3 className="text-sm font-semibold text-slate-300 -mb-4">Source code</h3>
-            <div className="rounded-xl border border-purple-500/20 bg-slate-950 overflow-hidden shadow-inner">
-              <div className="flex items-center justify-between px-4 py-2 bg-slate-900/80 border-b border-purple-500/20 text-xs text-slate-400">
-                <span className="font-mono">{snippet.language}</span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={handleCopy}
-                  className="h-7 text-xs text-slate-300 hover:text-white hover:bg-slate-800 gap-1.5"
-                >
-                  {copied ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-400" /> Copied!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" /> Copy Code
-                    </>
-                  )}
-                </Button>
-              </div>
-              <pre className="p-4 text-xs font-mono text-slate-200 overflow-x-auto max-h-80 leading-relaxed">
-                <code>{snippet.code}</code>
-              </pre>
-            </div>
+            {/* Code Block: shared read-only preview */}
+            <ReadOnlySnippetPreview
+              snippet={snippet}
+              codePanelLabel="Source code"
+              copyEnabled
+            />
 
             {/* Tags */}
             {Array.isArray(snippet.tags) && snippet.tags.length > 0 && (
