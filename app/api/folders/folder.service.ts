@@ -1,8 +1,71 @@
 import { FolderRepository } from "./folder.repository";
 import { CreateFolderDTO, UpdateFolderDTO } from "./folder.validator";
 
+export type FolderErrorCode = "NOT_FOUND" | "FORBIDDEN" | "VALIDATION_ERROR" | "PROCESSING_ERROR";
+
+export class FolderServiceError extends Error {
+  constructor(
+    public readonly code: FolderErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "FolderServiceError";
+  }
+}
+
 export class FolderService {
   constructor(private readonly repo: FolderRepository) {}
+
+  /**
+   * Validates that the caller may access the given folder.
+   * Throws a typed error with a `code` property so bulk routes can map it to
+   * standardized per-item codes. Non-owners receive FORBIDDEN (never NOT_FOUND)
+   * so the existence of a folder is not disclosed to unauthorized callers.
+   */
+  async assertFolderAccess(folderId: string, callerWallet: string) {
+    if (!folderId || typeof folderId !== "string") {
+      throw new FolderServiceError("VALIDATION_ERROR", "Invalid folder id");
+    }
+
+    let folder;
+    try {
+      folder = await this.repo.findById(folderId);
+    } catch (err) {
+      throw new FolderServiceError("PROCESSING_ERROR", "Failed to load folder");
+    }
+
+    if (!folder) {
+      throw new FolderServiceError("NOT_FOUND", "Folder not found");
+    }
+
+    if (folder.owner_wallet_address !== callerWallet) {
+      throw new FolderServiceError("FORBIDDEN", "Insufficient permissions");
+    }
+
+    return folder;
+  }
+
+  /**
+   * Moves a snippet to the target folder (or removes it from any folder when
+   * folderId is null). Validates destination folder access before delegating
+   * to the repository. Safe to retry: assigning the same folder twice is a no-op.
+   */
+  async moveSnippetToFolder(snippetId: string, folderId: string | null, callerWallet: string) {
+    if (!snippetId || typeof snippetId !== "string") {
+      throw new FolderServiceError("VALIDATION_ERROR", "Invalid snippet id");
+    }
+
+    if (folderId !== null) {
+      await this.assertFolderAccess(folderId, callerWallet);
+    }
+
+    try {
+      return await this.repo.moveSnippetToFolder(snippetId, folderId, callerWallet);
+    } catch (err) {
+      if (err instanceof FolderServiceError) throw err;
+      throw new FolderServiceError("PROCESSING_ERROR", "Failed to move snippet to folder");
+    }
+  }
 
   async getFoldersByOwner(ownerWallet: string) {
     try {
