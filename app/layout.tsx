@@ -4,6 +4,8 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { Analytics } from "@vercel/analytics/next";
 import { Toaster as SonnerToaster } from "sonner";
 import ClientWalletProvider from "@/components/ClientWalletProvider";
+import KeyboardShortcutsProvider from "@/components/KeyboardShortcutsProvider";
+import KeyboardShortcutsHelp from "@/components/KeyboardShortcutsHelp";
 
 import { Toaster as UiToaster } from "@/components/ui/sonner";
 import "./globals.css";
@@ -46,6 +48,8 @@ export default function RootLayout({
 				</a>
 				<ClientWalletProvider>
 					{children}
+					<KeyboardShortcutsProvider />
+					<KeyboardShortcutsHelp />
 				</ClientWalletProvider>
 				<SonnerToaster position="top-right" richColors />
 				<Analytics />
