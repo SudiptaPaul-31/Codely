@@ -271,6 +271,45 @@ export class SnippetRepository {
     return result[0] || null;
   }
 
+  /**
+   * Fetch multiple snippets by id in a single query.
+   * Missing ids are simply absent from the result; this never throws.
+   * Rows are returned in the same order as the requested ids (duplicates in
+   * `ids` are collapsed to a single row).
+   */
+  async findManyByIds(ids: string[], options?: { includeDeleted?: boolean }) {
+    const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === "string" && id.length > 0)));
+    if (uniqueIds.length === 0) return [] as any[];
+
+    const includeDeleted = options?.includeDeleted ?? false;
+
+    const result = await this.sql`
+      SELECT * FROM snippets
+      WHERE id = ANY(${uniqueIds}::text[])
+        AND (${includeDeleted}::boolean = true OR is_deleted = false)
+    `;
+
+    const rows = result as any[];
+    const byId = new Map<string, any>();
+    for (const row of rows) {
+      byId.set(row.id, row);
+    }
+
+    return uniqueIds.map((id) => byId.get(id)).filter((row): row is any => Boolean(row));
+  }
+
+  /**
+   * Fetch a snippet by id regardless of soft-delete state.
+   * Used by idempotent bulk operations that must distinguish "already deleted"
+   * from "never existed".
+   */
+  async findByIdIncludingDeleted(id: string) {
+    const result = await this.sql`
+      SELECT * FROM snippets WHERE id = ${id}
+    `;
+    return result[0] || null;
+  }
+
   async findSharedUsers(snippetId: string) {
     const result = await this.sql`
       SELECT user_wallet_address, granted_by_wallet_address, created_at AS granted_at
@@ -434,6 +473,38 @@ export class SnippetRepository {
     `;
     if (result[0]) await logEvent("snippet_soft_deleted", deletedBy || result[0].owner_wallet_address, id, "Snippet soft deleted");
     return result[0] || null;
+  }
+
+  /**
+   * Soft delete multiple snippets in a single statement.
+   * Only rows that are not already deleted are updated, so the returned rows
+   * are exactly the ones this call actually changed (already-deleted or
+   * missing ids are absent, allowing callers to treat retries idempotently).
+   */
+  async bulkSoftDelete(ids: string[], deletedBy: string | null = null) {
+    const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === "string" && id.length > 0)));
+    if (uniqueIds.length === 0) return [] as any[];
+
+    const deletedAt = new Date();
+
+    const result = await this.sql`
+      UPDATE snippets
+      SET is_deleted = true, deleted_at = ${deletedAt}, deleted_by = ${deletedBy}
+      WHERE id = ANY(${uniqueIds}::text[])
+        AND is_deleted = false
+      RETURNING *
+    `;
+
+    const rows = result as any[];
+    for (const row of rows) {
+      await logEvent(
+        "snippet_soft_deleted",
+        deletedBy || row.owner_wallet_address,
+        row.id,
+        "Snippet soft deleted",
+      );
+    }
+    return rows;
   }
 
   /**

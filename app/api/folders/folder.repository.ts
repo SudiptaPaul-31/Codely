@@ -93,6 +93,39 @@ export class FolderRepository {
     return result as any[];
   }
 
+  async findByIdForOwner(id: string, ownerWallet: string) {
+    const result = await this.sql`
+      SELECT f.*,
+             COUNT(fs.snippet_id)::int AS snippet_count
+      FROM folders f
+      LEFT JOIN folder_snippets fs ON fs.folder_id = f.id
+      WHERE f.id = ${id} AND f.owner_wallet_address = ${ownerWallet}
+      GROUP BY f.id
+    `;
+    return result[0] || null;
+  }
+
+  async moveSnippetToFolder(snippetId: string, folderId: string | null) {
+    // Remove the snippet from any existing folder assignments first so the
+    // move is atomic per snippet and repeated moves are idempotent.
+    await this.sql`
+      DELETE FROM folder_snippets
+      WHERE snippet_id = ${snippetId}
+    `;
+
+    if (folderId === null) {
+      return null;
+    }
+
+    const result = await this.sql`
+      INSERT INTO folder_snippets (folder_id, snippet_id)
+      VALUES (${folderId}, ${snippetId})
+      ON CONFLICT (folder_id, snippet_id) DO NOTHING
+      RETURNING *
+    `;
+    return result[0] || null;
+  }
+
   async isOwner(folderId: string, walletAddress: string): Promise<boolean> {
     const result = await this.sql`
       SELECT 1 FROM folders

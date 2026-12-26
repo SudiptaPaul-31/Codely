@@ -14,9 +14,51 @@ import {
   verifySnippetOwnershipProof,
 } from "@/lib/snippet-ownership-proof";
 import { StellarRecoveryService } from "@/lib/stellar-recovery.service";
+import { FolderRepository } from "../folders/folder.repository";
+
+export type BulkItemStatus = "success" | "failed";
+
+export type BulkItemErrorCode =
+  | "VALIDATION_ERROR"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "PROCESSING_ERROR";
+
+export interface BulkItemResult {
+  snippetId: string;
+  status: BulkItemStatus;
+  code?: BulkItemErrorCode;
+  message?: string;
+  reason?: string;
+  data?: any;
+}
+
+export interface BulkOperationResult {
+  results: BulkItemResult[];
+  summary: {
+    total: number;
+    succeeded: number;
+    failed: number;
+  };
+}
+
+export class BulkOperationError extends Error {
+  constructor(
+    public readonly code: BulkItemErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BulkOperationError";
+  }
+}
+
+const MAX_BULK_IDS = 500;
 
 export class SnippetService {
   private recoveryService = new StellarRecoveryService();
+  private folderRepository = new FolderRepository();
 
   constructor(private snippetRepository: SnippetRepository) {}
 
@@ -645,6 +687,390 @@ export class SnippetService {
         ? error
         : new Error("Failed to permanently delete snippet");
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bulk operations
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Normalize and de-duplicate a list of snippet identifiers while preserving
+   * the caller's original order. Invalid identifiers are reported as
+   * VALIDATION_ERROR results without interrupting valid items.
+   */
+  private normalizeBulkIds(
+    ids: unknown,
+  ): { validIds: string[]; invalidResults: BulkItemResult[] } {
+    const invalidResults: BulkItemResult[] = [];
+    const seen = new Set<string>();
+    const validIds: string[] = [];
+
+    if (!Array.isArray(ids)) {
+      return { validIds, invalidResults };
+    }
+
+    for (const raw of ids) {
+      if (typeof raw !== "string" || raw.trim().length === 0) {
+        invalidResults.push({
+          snippetId: typeof raw === "string" ? raw : String(raw),
+          status: "failed",
+          code: "VALIDATION_ERROR",
+          message: "Invalid snippet identifier",
+          reason: "Invalid snippet identifier",
+        });
+        continue;
+      }
+      const id = raw.trim();
+      if (seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      validIds.push(id);
+    }
+
+    return { validIds, invalidResults };
+  }
+
+  private summarize(results: BulkItemResult[]): BulkOperationResult {
+    const succeeded = results.filter((r) => r.status === "success").length;
+    return {
+      results,
+      summary: {
+        total: results.length,
+        succeeded,
+        failed: results.length - succeeded,
+      },
+    };
+  }
+
+  private isOwner(snippet: any, wallet: string | null): boolean {
+    if (!wallet) return false;
+    const owner = snippet?.owner_wallet_address;
+    if (!owner) return false;
+    return String(owner).toUpperCase() === wallet.toUpperCase();
+  }
+
+  private async canViewSnippet(snippet: any, wallet: string | null): Promise<boolean> {
+    if (this.isOwner(snippet, wallet)) return true;
+    if (!wallet) return false;
+    if (snippet?.visibility === "public") return true;
+    if (snippet?.visibility === "shared") {
+      try {
+        const shared = await this.snippetRepository.findSharedUsers(snippet.id);
+        return shared.some(
+          (u: any) =>
+            String(u.user_wallet_address).toUpperCase() === wallet.toUpperCase(),
+        );
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Bulk export: returns only snippets the viewer is authorized to view.
+   * Unauthorized or missing snippets yield a generic failure result that does
+   * not reveal existence or metadata.
+   */
+  async bulkExportSnippets(
+    ids: unknown,
+    viewerWallet: string | null,
+  ): Promise<BulkOperationResult> {
+    const { validIds, invalidResults } = this.normalizeBulkIds(ids);
+    const results: BulkItemResult[] = [...invalidResults];
+
+    if (validIds.length > MAX_BULK_IDS) {
+      throw new BulkOperationError(
+        "VALIDATION_ERROR",
+        `Too many snippet identifiers (max ${MAX_BULK_IDS})`,
+      );
+    }
+
+    for (const id of validIds) {
+      try {
+        const snippet = await this.snippetRepository.findById(id);
+        if (!snippet || snippet.deleted_at) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "NOT_FOUND",
+            message: "Snippet not found or not accessible",
+            reason: "Snippet not found or not accessible",
+          });
+          continue;
+        }
+
+        const allowed = await this.canViewSnippet(snippet, viewerWallet);
+        if (!allowed) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "FORBIDDEN",
+            message: "Insufficient permissions",
+            reason: "Insufficient permissions",
+          });
+          continue;
+        }
+
+        results.push({
+          snippetId: id,
+          status: "success",
+          data: {
+            id: snippet.id,
+            title: snippet.title,
+            description: snippet.description,
+            code: snippet.code,
+            language: snippet.language,
+            tags: snippet.tags,
+            visibility: snippet.visibility,
+            ownerWalletAddress: snippet.owner_wallet_address,
+            ipfsCid: snippet.ipfs_cid,
+            createdAt: snippet.created_at,
+            updatedAt: snippet.updated_at,
+          },
+        });
+      } catch (error) {
+        console.error("[Service] Bulk export item failed:", id, error);
+        results.push({
+          snippetId: id,
+          status: "failed",
+          code: "PROCESSING_ERROR",
+          message: "Failed to process snippet",
+          reason: "Failed to process snippet",
+        });
+      }
+    }
+
+    const outcome = this.summarize(results);
+    await appendActivityLog("snippet.bulk_exported", "snippet", {
+      actorWallet: viewerWallet,
+      metadata: {
+        operation: "bulk_export",
+        snippetIds: validIds,
+        timestamp: new Date().toISOString(),
+        outcomes: results.map((r) => ({
+          snippetId: r.snippetId,
+          status: r.status,
+          code: r.code,
+        })),
+      },
+    });
+
+    return outcome;
+  }
+
+  /**
+   * Bulk move: assigns multiple snippets to a target folder. The destination
+   * folder must be owned by the caller. Each snippet is processed
+   * independently; already-in-folder is treated as success (idempotent).
+   */
+  async bulkMoveSnippets(
+    ids: unknown,
+    folderId: string,
+    callerWallet: string | null,
+  ): Promise<BulkOperationResult> {
+    if (!callerWallet) {
+      throw new BulkOperationError("UNAUTHORIZED", "Authentication required");
+    }
+    if (typeof folderId !== "string" || folderId.trim().length === 0) {
+      throw new BulkOperationError("VALIDATION_ERROR", "Invalid folder identifier");
+    }
+
+    const folder = await this.folderRepository.findById(folderId);
+    if (!folder) {
+      throw new BulkOperationError("NOT_FOUND", "Folder not found");
+    }
+    if (
+      !folder.owner_wallet_address ||
+      String(folder.owner_wallet_address).toUpperCase() !== callerWallet.toUpperCase()
+    ) {
+      throw new BulkOperationError(
+        "FORBIDDEN",
+        "Insufficient permissions for destination folder",
+      );
+    }
+
+    const { validIds, invalidResults } = this.normalizeBulkIds(ids);
+    const results: BulkItemResult[] = [...invalidResults];
+
+    if (validIds.length > MAX_BULK_IDS) {
+      throw new BulkOperationError(
+        "VALIDATION_ERROR",
+        `Too many snippet identifiers (max ${MAX_BULK_IDS})`,
+      );
+    }
+
+    for (const id of validIds) {
+      try {
+        const snippet = await this.snippetRepository.findById(id);
+        if (!snippet || snippet.deleted_at) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "NOT_FOUND",
+            message: "Snippet not found or not accessible",
+            reason: "Snippet not found or not accessible",
+          });
+          continue;
+        }
+
+        if (!this.isOwner(snippet, callerWallet)) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "FORBIDDEN",
+            message: "Insufficient permissions",
+            reason: "Insufficient permissions",
+          });
+          continue;
+        }
+
+        if (snippet.folder_id === folderId) {
+          results.push({ snippetId: id, status: "success" });
+          continue;
+        }
+
+        const updated = await this.snippetRepository.update(id, {
+          folderId,
+        } as any);
+        if (!updated) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "PROCESSING_ERROR",
+            message: "Failed to move snippet",
+            reason: "Failed to move snippet",
+          });
+          continue;
+        }
+
+        results.push({ snippetId: id, status: "success" });
+      } catch (error) {
+        console.error("[Service] Bulk move item failed:", id, error);
+        results.push({
+          snippetId: id,
+          status: "failed",
+          code: "PROCESSING_ERROR",
+          message: "Failed to process snippet",
+          reason: "Failed to process snippet",
+        });
+      }
+    }
+
+    const outcome = this.summarize(results);
+    await appendActivityLog("snippet.bulk_moved", "snippet", {
+      actorWallet: callerWallet,
+      metadata: {
+        operation: "bulk_move",
+        folderId,
+        snippetIds: validIds,
+        timestamp: new Date().toISOString(),
+        outcomes: results.map((r) => ({
+          snippetId: r.snippetId,
+          status: r.status,
+          code: r.code,
+        })),
+      },
+    });
+
+    return outcome;
+  }
+
+  /**
+   * Bulk delete: soft-deletes each owned snippet independently. Already-deleted
+   * owned snippets are treated as success (idempotent). Non-owned snippets are
+   * reported as FORBIDDEN without leaking existence.
+   */
+  async bulkDeleteSnippets(
+    ids: unknown,
+    callerWallet: string | null,
+  ): Promise<BulkOperationResult> {
+    if (!callerWallet) {
+      throw new BulkOperationError("UNAUTHORIZED", "Authentication required");
+    }
+
+    const { validIds, invalidResults } = this.normalizeBulkIds(ids);
+    const results: BulkItemResult[] = [...invalidResults];
+
+    if (validIds.length > MAX_BULK_IDS) {
+      throw new BulkOperationError(
+        "VALIDATION_ERROR",
+        `Too many snippet identifiers (max ${MAX_BULK_IDS})`,
+      );
+    }
+
+    for (const id of validIds) {
+      try {
+        const snippet = await this.snippetRepository.findById(id);
+        if (!snippet) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "NOT_FOUND",
+            message: "Snippet not found or not accessible",
+            reason: "Snippet not found or not accessible",
+          });
+          continue;
+        }
+
+        if (!this.isOwner(snippet, callerWallet)) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "FORBIDDEN",
+            message: "Insufficient permissions",
+            reason: "Insufficient permissions",
+          });
+          continue;
+        }
+
+        if (snippet.deleted_at) {
+          results.push({ snippetId: id, status: "success" });
+          continue;
+        }
+
+        const deleted = await this.snippetRepository.softDelete(id, callerWallet);
+        if (!deleted) {
+          results.push({
+            snippetId: id,
+            status: "failed",
+            code: "PROCESSING_ERROR",
+            message: "Failed to delete snippet",
+            reason: "Failed to delete snippet",
+          });
+          continue;
+        }
+
+        results.push({ snippetId: id, status: "success" });
+      } catch (error) {
+        console.error("[Service] Bulk delete item failed:", id, error);
+        results.push({
+          snippetId: id,
+          status: "failed",
+          code: "PROCESSING_ERROR",
+          message: "Failed to process snippet",
+          reason: "Failed to process snippet",
+        });
+      }
+    }
+
+    const outcome = this.summarize(results);
+    await appendActivityLog("snippet.bulk_deleted", "snippet", {
+      actorWallet: callerWallet,
+      metadata: {
+        operation: "bulk_delete",
+        snippetIds: validIds,
+        timestamp: new Date().toISOString(),
+        outcomes: results.map((r) => ({
+          snippetId: r.snippetId,
+          status: r.status,
+          code: r.code,
+        })),
+      },
+    });
+
+    return outcome;
   }
 
 }
