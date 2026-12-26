@@ -16,6 +16,7 @@ import { appendActivityLog, extractIp, extractUserAgent } from "@/lib/activity-l
 import { SignatureMiddleware } from "../signature.middleware";
 import { ShareService } from "../share.service";
 import { ShareRepository } from "../share.repository";
+import { SnippetDocumentationRepository } from "@/lib/snippet-documentation.repository";
 
 // Dependency Injection instantiation
 const repository = new SnippetRepository();
@@ -23,6 +24,25 @@ const service = new SnippetService(repository);
 const ownershipMiddleware = new OwnershipMiddleware();
 const signatureMiddleware = new SignatureMiddleware();
 const shareService = new ShareService(new ShareRepository(), repository);
+const documentationRepository = new SnippetDocumentationRepository();
+
+/**
+ * Attach structured documentation to a snippet response. Documentation is
+ * optional: a missing document or a lookup failure returns null and never
+ * breaks snippet retrieval.
+ */
+async function withDocumentation(
+  snippet: unknown,
+  snippetId: string,
+): Promise<Record<string, unknown>> {
+  let documentation = null;
+  try {
+    documentation = await documentationRepository.findBySnippetId(snippetId);
+  } catch (error) {
+    console.error("[snippets] Failed to load snippet documentation:", error);
+  }
+  return { ...(snippet as Record<string, unknown>), documentation };
+}
 
 export async function GET(
   req: NextRequest,
@@ -72,7 +92,7 @@ export async function GET(
       !!viewerWallet && (!ownerWallet || viewerWallet === ownerWallet);
 
     if (visibility === "public" || isOwner) {
-      return NextResponse.json(snippet);
+      return NextResponse.json(await withDocumentation(snippet, id));
     }
 
     if (visibility === "private") {
@@ -122,7 +142,7 @@ export async function GET(
         );
       }
 
-      return NextResponse.json(snippet);
+      return NextResponse.json(await withDocumentation(snippet, id));
     }
 
     // Fallback: treat unknown visibility as private
